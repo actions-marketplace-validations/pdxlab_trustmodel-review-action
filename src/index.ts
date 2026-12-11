@@ -1,7 +1,7 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
-import { detectAiChanges } from './detector';
-import { runEval, EvalResult, verifiedPass, notRun, skipped, ReviewApiError } from './eval';
+import { detectAiChangeSet } from './detector';
+import { runEval, EvalResult, verifiedPass, notRun, skipped, ReviewApiError, requestOidcToken } from './eval';
 import { publishResult } from './comment';
 import { readTrustmodelConfig, ReviewMode } from './config';
 import { normalizeWebsiteDomain, scanWebsite, WebsiteResult } from './website';
@@ -36,18 +36,29 @@ export async function run(): Promise<void> {
     if (input && !/^[0-9]+$/.test(input)) throw new Error('Invalid threshold.');
     const cfg = await readTrustmodelConfig({ apiKey, threshold: input ? Number(input) : undefined,
       framework: core.getInput('framework') || undefined, detectPatterns: core.getInput('detect').split(',').map(s => s.trim()).filter(Boolean),
-      baseUrl: core.getInput('base_url') || 'https://api.trustmodel.ai', mode: core.getInput('mode') || undefined });
+      baseUrl: core.getInput('base_url') || 'https://api.trustmodel.ai', mode: core.getInput('mode') || undefined,
+      baseSha: pr.base.sha });
     mode = cfg.mode;
     threshold = cfg.threshold;
     core.info(`Trust Review mode: ${mode}.`);
-    changedFiles = await detectAiChanges({ baseSha: pr.base.sha, headSha: pr.head.sha, patterns: cfg.detectPatterns });
-    core.info(`Detected ${changedFiles.length} matching file path(s). Source content is never read or uploaded.`);
+    if (cfg.prConfigIgnored) {
+      core.notice('This PR changes .trustmodel.yml. Its settings take effect after it is merged; this run uses the base branch settings.');
+    }
+    const detected = await detectAiChangeSet({ baseSha: pr.base.sha, headSha: pr.head.sha, patterns: cfg.detectPatterns });
+    changedFiles = [...detected.pathMatched, ...detected.importMatched];
+    core.info(`Detected ${detected.pathMatched.length} AI file path(s) and ${detected.importMatched.length} file(s) importing an AI SDK. `
+              + 'File contents are read only on this runner to find imports and are never uploaded.');
     if (!changedFiles.length) {
       result = skipped();
     } else {
       const domain = core.getInput('website_domain');
       if (domain) websiteRequest = { baseUrl: cfg.baseUrl, domain: normalizeWebsiteDomain(domain) };
-      result = await runEval({ cfg, changedFiles, baseSha: pr.base.sha, headSha: pr.head.sha,
+      // TRUS-2689: GitHub's proof that this run is in this repository (needs id-token: write).
+      const oidcToken = await requestOidcToken();
+      core.info(oidcToken ? 'Sending GitHub OIDC proof of this repository.'
+                          : 'No GitHub OIDC token (add `permissions: id-token: write`; fork PRs never get one).');
+      result = await runEval({ cfg, changedFiles: detected.pathMatched, importMatchedFiles: detected.importMatched,
+                             oidcToken, baseSha: pr.base.sha, headSha: pr.head.sha,
                              repo: `${ctx.repo.owner}/${ctx.repo.repo}`, prNumber: pr.number });
     }
   } catch (error) {

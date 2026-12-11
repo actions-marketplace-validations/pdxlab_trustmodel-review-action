@@ -6,7 +6,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { runEval, parseResult, unavailable, verifiedPass, skipped, evaluationError, commitState } = require('../dist_ts/eval.js');
 const { buildComment, publishResult, statusDescription, ADVISORY_NOTE } = require('../dist_ts/comment.js');
-const { detectAiChanges, matchesDetection } = require('../dist_ts/detector.js');
+const { detectAiChanges, detectAiChangeSet, hasAiImport, matchesDetection, MAX_IMPORT_FILE_BYTES } = require('../dist_ts/detector.js');
 const { readTrustmodelConfig } = require('../dist_ts/config.js');
 const { scanWebsite, normalizeWebsiteDomain } = require('../dist_ts/website.js');
 const cfg = { apiKey: 'tm-test', baseUrl: 'http://127.0.0.1:8000', threshold: 65, detectPatterns: [] };
@@ -146,11 +146,140 @@ test('detector applies the default excludes to a real diff without reading conte
   } finally {process.chdir(old);fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('AI SDK imports are found in ordinary-looking source files on the runner (TRUS-2642)', async()=>{
+  const old=process.cwd();const dir=fs.mkdtempSync(path.join(os.tmpdir(),'trust-imports-'));
+  const git=(...args)=>execFileSync('git',args,{cwd:dir,encoding:'utf8'}).trim();
+  const write=(f,c)=>{fs.mkdirSync(path.dirname(path.join(dir,f)),{recursive:true});fs.writeFileSync(path.join(dir,f),c);};
+  try {
+    git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+    write('README.md','base');write('src/old_llm.py','from openai import OpenAI\n');
+    git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
+    write('src/llm.py','import os\nfrom openai import OpenAI\n');
+    write('src/chat.ts',"import Anthropic from '@anthropic-ai/sdk';\n");
+    write('src/loader.js','const { X } = require("langchain/document_loaders");\n');
+    write('src/notes.py','# use openai later\nx = "import openai"\n');            // comment and string only
+    write('docs/setup.md','from openai import OpenAI\n');                          // not a source file
+    write('http/user_agent.py','import openai\n');                                 // excluded path
+    write('node_modules/x/index.js',"import OpenAI from 'openai';\n");            // dependency
+    write('src/big.py','import openai\n'+'#'.repeat(MAX_IMPORT_FILE_BYTES));        // over the size cap
+    write('src/blob.py','import openai\n\0binary');                                // binary
+    write('agents/run.py','plain');                                               // path rule match
+    fs.rmSync(path.join(dir,'src/old_llm.py'));                                    // deleted at head
+    git('add','-A');git('commit','-qm','head');const head=git('rev-parse','HEAD');
+    process.chdir(dir);
+    const set=await detectAiChangeSet({baseSha:base,headSha:head,patterns:[]});
+    assert.deepEqual(set.pathMatched,['agents/run.py']);
+    assert.deepEqual(set.importMatched.sort(),['src/chat.ts','src/llm.py','src/loader.js']);
+    // A custom detect list means exactly what it says: no import scan.
+    assert.deepEqual(await detectAiChangeSet({baseSha:base,headSha:head,patterns:['agents/**']}),
+                     {pathMatched:['agents/run.py'],importMatched:[]});
+    // The path-only detector is unchanged.
+    assert.deepEqual(await detectAiChanges({baseSha:base,headSha:head,patterns:[]}),['agents/run.py']);
+  } finally {process.chdir(old);fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('AI import matching: import statements only (TRUS-2642)', ()=>{
+  for (const [f,t] of [['a.py','import openai'],['a.py','from langchain_openai import ChatOpenAI'],
+    ['a.py','  from anthropic import Anthropic'],['a.py','import google.generativeai as genai'],
+    ['a.py','client = boto3.client("bedrock-runtime")'],['a.ts',"import { generateText } from 'ai';"],
+    ['a.ts',"import { openai } from '@ai-sdk/openai';"],['a.js',"const m = await import('openai');"],
+    ['a.mjs',"import OpenAI from 'openai/index.mjs';"],['a.tsx',"import { ChatOllama } from '@langchain/ollama';"]])
+    assert.equal(hasAiImport(f,t),true,t);
+  for (const [f,t] of [['a.py','import openai_helpers'],['a.py','# import openai'],['a.py','x = "openai"'],
+    ['a.ts',"import x from 'ai-tools';"],['a.ts',"import x from 'openai-like';"],['a.js','// uses the openai api']])
+    assert.equal(hasAiImport(f,t),false,t);
+});
+
+test('import-matched paths are sent only when present, as paths (TRUS-2642)', async()=>{
+  let body;
+  await runEval({...opts, importMatchedFiles:['src/llm.py'], transport: async (url, req) => {
+    body = JSON.parse(req.body); return json(na);
+  }});
+  assert.deepEqual(body.import_matched_files,['src/llm.py']);
+  assert.deepEqual(body.changed_files,['agents/run.py']);
+  await runEval({...opts, importMatchedFiles:[], transport: async (url, req) => { body = JSON.parse(req.body); return json(na); }});
+  assert.ok(!('import_matched_files' in body));
+});
+
+// A throwaway repo whose base commit holds `baseConfig` as .trustmodel.yml
+// (none when undefined). `pr(content)` commits a PR change to the file
+// (undefined deletes it) and leaves it checked out, like actions/checkout.
+async function withConfigRepo(baseConfig, fn) {
+  const old=process.cwd(); const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tr-config-'));
+  const git=(...args)=>execFileSync('git',args,{cwd:dir,encoding:'utf8'}).trim();
+  try {
+    git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+    fs.writeFileSync(path.join(dir,'README.md'),'base\n');
+    if (baseConfig !== undefined) fs.writeFileSync(path.join(dir,'.trustmodel.yml'),baseConfig);
+    git('add','-A');git('commit','-qm','base');const base=git('rev-parse','HEAD');
+    const pr=(content)=>{
+      const file=path.join(dir,'.trustmodel.yml');
+      if (content === undefined) fs.rmSync(file,{force:true}); else fs.writeFileSync(file,content);
+      git('add','-A');git('commit','-qm','pr','--allow-empty');
+    };
+    process.chdir(dir);
+    await fn({ base, pr });
+  } finally { process.chdir(old); fs.rmSync(dir,{recursive:true,force:true}); }
+}
+
 test('config rejects unsafe API origins and invalid thresholds', async()=>{
-  for(const baseUrl of ['http://remote.example','https://token@remote.example','https://remote.example/api/']) {
-    await assert.rejects(readTrustmodelConfig({...cfg,baseUrl}));
-  }
-  await assert.rejects(readTrustmodelConfig({...cfg,threshold:0}));
+  await withConfigRepo(undefined, async ({ base }) => {
+    for(const baseUrl of ['http://remote.example','https://token@remote.example','https://remote.example/api/']) {
+      await assert.rejects(readTrustmodelConfig({...cfg,baseUrl,baseSha:base}), /base_url/);
+    }
+    await assert.rejects(readTrustmodelConfig({...cfg,threshold:0,baseSha:base}), /threshold/);
+  });
+});
+
+// ---- A PR cannot loosen its own gate through .trustmodel.yml ----
+test('a PR switching .trustmodel.yml to advisory is still reviewed in enforce mode', async () => {
+  await withConfigRepo('eval:\n  mode: enforce\n', async ({ base, pr }) => {
+    pr('eval:\n  mode: advisory\n');
+    const c = await readTrustmodelConfig({...cfg,threshold:undefined,baseSha:base});
+    assert.equal(c.mode,'enforce');
+    assert.equal(c.prConfigIgnored,true);
+  });
+});
+test('a PR narrowing detect or lowering the threshold in .trustmodel.yml does not apply to itself', async () => {
+  await withConfigRepo('eval:\n  mode: enforce\n  threshold: 80\n', async ({ base, pr }) => {
+    pr('detect:\n  - nothing-matches/**\neval:\n  mode: enforce\n  threshold: 1\n');
+    const c = await readTrustmodelConfig({...cfg,threshold:undefined,baseSha:base});
+    assert.deepEqual(c.detectPatterns,[]);
+    assert.equal(c.threshold,80);
+  });
+});
+test('deleting .trustmodel.yml in the PR keeps the base settings', async () => {
+  await withConfigRepo('eval:\n  mode: enforce\n', async ({ base, pr }) => {
+    pr(undefined);
+    assert.equal((await readTrustmodelConfig({...cfg,threshold:undefined,baseSha:base})).mode,'enforce');
+  });
+});
+test('a PR that adds .trustmodel.yml gets the defaults until it is merged', async () => {
+  await withConfigRepo(undefined, async ({ base, pr }) => {
+    pr('eval:\n  mode: enforce\n  threshold: 90\n');
+    const c = await readTrustmodelConfig({...cfg,threshold:undefined,baseSha:base});
+    assert.equal(c.mode,'advisory'); assert.equal(c.threshold,65); assert.equal(c.prConfigIgnored,true);
+  });
+});
+test('base branch .trustmodel.yml applies when the PR does not change it', async () => {
+  await withConfigRepo('detect:\n  - src/ai/**\neval:\n  mode: enforce\n  threshold: 75\n  framework: eu-ai-act\n', async ({ base, pr }) => {
+    pr('detect:\n  - src/ai/**\neval:\n  mode: enforce\n  threshold: 75\n  framework: eu-ai-act\n');
+    const c = await readTrustmodelConfig({...cfg,threshold:undefined,baseSha:base});
+    assert.equal(c.mode,'enforce'); assert.equal(c.threshold,75); assert.equal(c.framework,'eu-ai-act');
+    assert.deepEqual(c.detectPatterns,['src/ai/**']); assert.equal(c.prConfigIgnored,false);
+  });
+});
+test('a base commit missing from the clone fails closed instead of reading the PR copy', async () => {
+  await withConfigRepo('eval:\n  mode: enforce\n', async () => {
+    fs.writeFileSync('.trustmodel.yml','eval:\n  mode: advisory\n');
+    await assert.rejects(readTrustmodelConfig({...cfg,baseSha:'c'.repeat(40)}));
+    await assert.rejects(readTrustmodelConfig({...cfg,baseSha:'HEAD;echo unsafe'}), /Invalid base commit/);
+  });
+});
+test('an oversized base .trustmodel.yml is rejected', async () => {
+  await withConfigRepo('#'.repeat(65537), async ({ base }) => {
+    await assert.rejects(readTrustmodelConfig({...cfg,baseSha:base}), /too large/);
+  });
 });
 
 test('website scan requires an explicit public domain, never guesses from a repository', () => {
@@ -266,17 +395,17 @@ test('publishing without a mode stays enforce (no silent behaviour change for ca
   assert.equal(kit.calls[0][1].state,'failure');
 });
 test('mode resolves input, then .trustmodel.yml, then advisory; bad values are rejected', async () => {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tr-mode-')); const cwd=process.cwd();
-  try {
-    process.chdir(dir);
-    assert.equal((await readTrustmodelConfig({...cfg})).mode,'advisory');
-    fs.writeFileSync('.trustmodel.yml','eval:\n  mode: enforce\n');
-    assert.equal((await readTrustmodelConfig({...cfg})).mode,'enforce');
-    assert.equal((await readTrustmodelConfig({...cfg,mode:'advisory'})).mode,'advisory');
-    await assert.rejects(readTrustmodelConfig({...cfg,mode:'block'}));
-    fs.writeFileSync('.trustmodel.yml','eval:\n  mode: true\n');
-    await assert.rejects(readTrustmodelConfig({...cfg}));
-  } finally { process.chdir(cwd); fs.rmSync(dir,{recursive:true,force:true}); }
+  await withConfigRepo(undefined, async ({ base }) => {
+    assert.equal((await readTrustmodelConfig({...cfg,baseSha:base})).mode,'advisory');
+  });
+  await withConfigRepo('eval:\n  mode: enforce\n', async ({ base }) => {
+    assert.equal((await readTrustmodelConfig({...cfg,baseSha:base})).mode,'enforce');
+    assert.equal((await readTrustmodelConfig({...cfg,mode:'advisory',baseSha:base})).mode,'advisory');
+    await assert.rejects(readTrustmodelConfig({...cfg,mode:'block',baseSha:base}));
+  });
+  await withConfigRepo('eval:\n  mode: true\n', async ({ base }) => {
+    await assert.rejects(readTrustmodelConfig({...cfg,baseSha:base}));
+  });
 });
 
 // ---- TRUS-2605: gateway says no AI files changed -> same as the Action's own skip ----
@@ -314,6 +443,7 @@ const RUN = '12345678-1234-1234-1234-123456789abc';
 const SECRET = 'SERVER_TEXT_MUST_NOT_REACH_THE_PR';
 const refusalCases = [
   [402, {code:'insufficient_credits', detail:SECRET, run_id:RUN}, 'insufficient_credits', /not run: out of credits/, /Add credits in the TrustModel console/],
+  [402, {code:'per_agent_payment_required', detail:SECRET, run_id:RUN}, 'payment_required', /not run: payment method required/, /Add or update a card in the TrustModel console/],
   [429, {code:'tr_daily_limit_reached', detail:SECRET, run_id:RUN}, 'daily_limit', /not run: daily limit reached/, /00:00 UTC/],
   [429, {detail:SECRET}, 'rate_limited', /not run: too many requests/, /Re-run this workflow in a minute/],
   [401, {detail:SECRET}, 'api_key_rejected', /not run: API key rejected/, /TRUSTMODEL_API_KEY/],
@@ -367,4 +497,83 @@ test('an evaluation that errored on the server says it failed, not unavailable',
 
 test('an unavailable evaluator keeps its original comment', () => {
   assert.match(buildComment(unavailable()), /Trust Review — not available/);
+});
+
+// ---- TRUS-2689: GitHub OIDC proof of the repository ----
+const { requestOidcToken, OIDC_AUDIENCE } = require('../dist_ts/eval.js');
+const OIDC = 'synthetic.oidc-token.for-tests';
+
+test('the OIDC token is sent as a header on the review request only, never in the body or on polls', async () => {
+  const seen = [];
+  const result = await runEval({...opts, oidcToken: OIDC, pollIntervalMs: 1, transport: async (url, req) => {
+    seen.push({url, headers: req.headers, body: req.body});
+    return seen.length === 1 ? json({...na, status:'running', run_id:RUN}, 201) : json({...na, run_id:RUN});
+  }});
+  assert.equal(seen[0].headers['X-GitHub-OIDC-Token'], OIDC);
+  assert.ok(!seen[0].body.includes(OIDC));
+  assert.equal(seen[1].headers['X-GitHub-OIDC-Token'], undefined);
+  assert.equal(result.status, 'not_available');
+  assert.equal(result.reason, undefined);   // a token was sent: keep the server's generic answer
+});
+
+test('without a token the request has no OIDC header and the PR says how to verify the repo', async () => {
+  let headers;
+  const result = await runEval({...opts, transport: async (url, req) => { headers = req.headers; return json(na, 201); }});
+  assert.ok(!('X-GitHub-OIDC-Token' in headers));
+  assert.equal(result.reason, 'repo_not_connected');
+  assert.equal(verifiedPass(result), false);
+  const comment = buildComment(result);
+  assert.match(comment, /not run: repository not verified/);
+  assert.match(comment, /id-token: write/);
+  assert.match(comment, /forks cannot be verified/);
+  assert.equal(commitState(result, 'enforce'), 'pending');
+  assert.equal(commitState(result, 'advisory'), 'success');
+});
+
+test('no_ai_changes and real results are not changed by a missing token', async () => {
+  const skip = await runEval({...opts, transport: async () => json({...na, reason:'no_ai_changes'}, 201)});
+  assert.equal(skip.status, 'skipped');
+  const scored = await runEval({...opts, transport: async () => json({...na, status:'passed', passed:true, pr_diff_evaluated:true, trust_score:90}, 201)});
+  assert.equal(scored.reason, undefined);
+  assert.ok(verifiedPass(scored));
+});
+
+for (const [code, heading, next] of [
+  ['repo_not_verified', /not run: repository not verified/, /Re-run this workflow/],
+  ['github_app_not_installed', /not run: GitHub App not installed/, /Install the trustmodel-review GitHub App/],
+  ['repo_verification_unavailable', /not run: verification unavailable/, /Re-run this workflow/],
+]) test(`server reason ${code} is explained on the PR from the code only`, async () => {
+  const result = await runEval({...opts, oidcToken: OIDC, transport: async () => json({...na, reason: code, message: SECRET}, 201)});
+  assert.equal(result.status, 'not_available');
+  assert.equal(result.reason, code);
+  assert.equal(verifiedPass(result), false);
+  for (const mode of ['advisory', 'enforce']) {
+    const comment = buildComment(result, undefined, mode);
+    assert.match(comment, heading);
+    assert.match(comment, next);
+    assert.doesNotMatch(comment, new RegExp(SECRET));
+    assert.ok(statusDescription(result, mode).length <= 140);
+  }
+});
+
+test('a verification reason on a scored or errored answer is ignored', () => {
+  assert.equal(parseResult({...na, status:'error', reason:'github_app_not_installed'}).reason, 'evaluation_error');
+  assert.equal(parseResult({...na, status:'failed', pr_diff_evaluated:true, trust_score:40, reason:'repo_not_verified'}).reason, undefined);
+});
+
+test('requestOidcToken asks for the trustmodel-review audience and never throws', async () => {
+  const saved = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  try {
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    assert.equal(await requestOidcToken(async () => { throw new Error('must not be called'); }), undefined);
+    process.env.ACTIONS_ID_TOKEN_REQUEST_URL = 'https://example.invalid/token';
+    let audience;
+    assert.equal(await requestOidcToken(async (aud) => { audience = aud; return OIDC; }), OIDC);
+    assert.equal(audience, OIDC_AUDIENCE);
+    assert.equal(OIDC_AUDIENCE, 'trustmodel-review');
+    assert.equal(await requestOidcToken(async () => { throw new Error('denied'); }), undefined);
+    assert.equal(await requestOidcToken(async () => ''), undefined);
+  } finally {
+    if (saved === undefined) delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL; else process.env.ACTIONS_ID_TOKEN_REQUEST_URL = saved;
+  }
 });
