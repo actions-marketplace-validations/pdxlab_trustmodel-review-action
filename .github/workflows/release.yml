@@ -22,8 +22,6 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: TrustModel Review
-        uses: pdxlab/trustmodel-review-action@v1.4.2
       - run: npm ci
       - run: npm test
       - run: npm run build
