@@ -160,9 +160,10 @@ export const verifiedPass = (r: EvalResult): boolean => r.status === 'passed' &&
 export const skipped = (): EvalResult => ({ ...unavailable('No AI-related files changed; review skipped. No code was evaluated.'), status: 'skipped' });
 export function commitState(r: EvalResult, mode: ReviewMode = 'enforce'): 'success' | 'pending' | 'failure' | 'error' {
   if (r.status === 'skipped' || verifiedPass(r)) return 'success';
-  // Advisory never blocks or hangs a merge. The status description and the
-  // `passed` output still say the PR was not verified (see comment.ts).
-  if (mode === 'advisory') return 'success';
+  // TRUS-2941: green only ever means the two cases above. Advisory reports the
+  // rest as pending: not a pass, and not a failure. It blocks a merge only if the
+  // repository requires this check.
+  if (mode === 'advisory') return 'pending';
   if (r.status === 'not_available') return 'pending';
   return r.status === 'failed' && r.prDiffEvaluated ? 'failure' : 'error';
 }

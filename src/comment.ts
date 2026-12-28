@@ -5,9 +5,9 @@ import { WebsiteResult, websiteComment } from './website';
 export const MARKER = '<!-- trustmodel-trust-review -->';
 type Octokit = ReturnType<typeof github.getOctokit>;
 
-// TRUS-2595: said on every advisory result that did not verifiably pass, so a
-// green advisory status is never read as a passed review.
-export const ADVISORY_NOTE = '_Advisory mode: this result does not block the merge. Set `mode: enforce` to gate merges on it._';
+// TRUS-2595: said on every advisory result that did not verifiably pass, so its
+// pending status is not read as a review that is still running.
+export const ADVISORY_NOTE = '_Advisory mode: this result does not block the merge unless your repository requires the `trustmodel/trust-review` check. Set `mode: enforce` to gate merges on it._';
 
 // Why Trust Review did not score this PR, in fixed text: the heading, what
 // happened, what the user can do, and the short commit-status form.

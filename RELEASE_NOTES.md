@@ -1,4 +1,4 @@
-# v1.5.0 — see what the Compliance score was checked against (TRUS-2790)
+# v1.5.0 — advisory is never green without a pass (TRUS-2941); see what the Compliance score was checked against (TRUS-2790)
 
 - The PR comment now says which law the Compliance score was checked against,
   for example `EU_AI_Act_2024`, or "general regulatory patterns" when no
@@ -19,6 +19,18 @@
   gateway that does not report the scope gets exactly the v1.4.2 comment.
 - README: corrected. `framework` never re-weighted the score; the five
   dimensions always use fixed weights (25/25/20/15/15).
+- **Behaviour change for `@v1` users in advisory mode (the default)
+  (TRUS-2941):** the `trustmodel/trust-review` status is green only when the PR
+  passed or had no AI files to review. A score below your threshold, or a review
+  that did not run, is now `pending` (yellow) instead of `success`. The status
+  text says which, for example "Advisory, not enforced: PR diff evaluation did
+  not pass (59/100)".
+  - Pending does not block a merge unless your repository requires the check. If
+    you made `trustmodel/trust-review` required, either remove that rule or set
+    `mode: enforce`.
+  - `mode: enforce` and the `passed` output are unchanged.
+- README: the GitHub App alone posts nothing; each repository also needs the
+  workflow.
 
 # v1.4.2 — see why each dimension got its score (TRUS-2710)
 
