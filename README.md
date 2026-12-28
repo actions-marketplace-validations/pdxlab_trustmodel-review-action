@@ -155,7 +155,7 @@ jobs:
 
 That's it. TR scores every AI-related PR and posts the score as a PR comment and a `trustmodel/trust-review` status.
 
-**Advisory by default.** Out of the box TR never blocks a merge: a score below your threshold (or a review that could not run) is posted, clearly labelled "Advisory, not enforced", with a green status. The `passed` output stays `false` unless the PR really passed, so a deploy step gated on it still stops.
+**Advisory by default.** Out of the box TR never blocks a merge: a score below your threshold (or a review that could not run) is posted, clearly labelled "Advisory, not enforced", with a yellow (`pending`) status, never a green one. GitHub shows `pending` as a check that has not completed, but the review is finished: the status text says what happened. Don't make the check required in this mode, because a pending required check blocks the merge. The `passed` output stays `false` unless the PR really passed, so a deploy step gated on it still stops.
 
 **To gate merges**, add `mode: enforce` (or `eval: { mode: enforce }` in `.trustmodel.yml`), then make `trustmodel/trust-review` a **required status check** in **Settings → Branches → Branch protection rules**. In enforce mode a below-threshold score fails the status, a service error is an error status, and an unavailable review stays pending.
 
@@ -536,7 +536,7 @@ What it reports:
 | Service error | `error` | `false` | Never fails open — a service error does not grant a pass |
 | Not run (out of credits, daily limit, API key rejected, too many requests) | `error` | `false` | PR comment says why and what to do (see below) |
 
-In advisory mode (the default) every row except a verified pass publishes `success`, labelled "Advisory, not enforced", so nothing blocks a merge.
+The table shows `mode: enforce`. In advisory mode (the default) the two `success` rows are the same and every other row publishes `pending`, labelled "Advisory, not enforced". That does not block a merge unless you made the check required. On v1.4.2 and earlier, advisory mode published `success` for every row.
 
 ### What the PR comment shows
 
@@ -589,6 +589,6 @@ The commit status (`trustmodel/trust-review`) is the merge gate — not the Acti
 - [TrustModel developer portal](https://trustmodel.ai/developers) — API keys, evaluation reports, dimension methodology
 - [TrustScore methodology](https://trustmodel.ai/trustscore-dimensions) — how each dimension is scored
 - [Compliance framework crosswalk](https://trustmodel.ai/standards) — NIST / EU AI Act / ISO 42001 mapping
-- [GitHub App (zero-YAML install)](https://github.com/apps/trustmodel-review) — install TR on every repo without editing workflow files
+- [TrustModel Review GitHub App](https://github.com/apps/trustmodel-review) — verifies your repository. It posts nothing by itself: each repo also needs the workflow above
 - [TR pricing and what's included](https://trustmodel.ai/trust-review-action) — full pricing breakdown
 - [Full evaluation pricing](https://trustmodel.ai/pricing) — OTEL eval, full reports, AgentCert, AGP

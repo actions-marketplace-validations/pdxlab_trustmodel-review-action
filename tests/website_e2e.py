@@ -191,15 +191,15 @@ def main():
             assert len(calls[before:]) == 1 and '/statuses/' in calls[-1][1]
             assert '"status":"skipped","passed":false' in quiet.stdout
             # TRUS-2595: with no mode set (advisory default), an unavailable AI
-            # change publishes a non-blocking success that says it is advisory,
-            # and the passed output stays false.
+            # change publishes a pending status (never green, TRUS-2941) that says
+            # it is advisory, and the passed output stays false.
             (work / 'agents' / 'run.py').write_text('print("advisory")\n')
             git('add', '.')
             git('commit', '-qm', 'advisory')
             state['head'] = git('rev-parse', 'HEAD')
             event.write_text(json.dumps({'pull_request': {'number': 1, 'head': {'sha': state['head']},
                                                          'base': {'sha': state['base']}}}))
-            state.update(wrong_key=False, website=False, expected_state='success',
+            state.update(wrong_key=False, website=False, expected_state='pending',
                          expected_desc='Advisory, not enforced: ')
             env.pop('INPUT_MODE')
             env['INPUT_API_KEY'] = 'tm-fixture-only'

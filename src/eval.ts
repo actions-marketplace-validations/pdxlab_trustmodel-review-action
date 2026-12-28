@@ -160,9 +160,10 @@ export const verifiedPass = (r: EvalResult): boolean => r.status === 'passed' &&
 export const skipped = (): EvalResult => ({ ...unavailable('No AI-related files changed; review skipped. No code was evaluated.'), status: 'skipped' });
 export function commitState(r: EvalResult, mode: ReviewMode = 'enforce'): 'success' | 'pending' | 'failure' | 'error' {
   if (r.status === 'skipped' || verifiedPass(r)) return 'success';
-  // Advisory never blocks or hangs a merge. The status description and the
-  // `passed` output still say the PR was not verified (see comment.ts).
-  if (mode === 'advisory') return 'success';
+  // TRUS-2941: green only ever means the two cases above. Advisory reports the
+  // rest as pending: not a pass, and not a failure. It blocks a merge only if the
+  // repository requires this check.
+  if (mode === 'advisory') return 'pending';
   if (r.status === 'not_available') return 'pending';
   return r.status === 'failed' && r.prDiffEvaluated ? 'failure' : 'error';
 }
@@ -217,6 +218,8 @@ export interface RunEvalOpts {
   oidcToken?: string;
   transport?: typeof fetch; timeoutMs?: number; pollIntervalMs?: number;
 }
+// TRUS-2941: status checks that may fail in a row before the review is given up.
+const MAX_POLL_RETRIES = 3;
 export async function runEval(opts: RunEvalOpts): Promise<EvalResult> {
   if (!opts.cfg.apiKey) return unavailable('PR diff evaluation is not available. An API key is required to record metadata.');
   const transport = opts.transport ?? fetch;
@@ -238,17 +241,27 @@ export async function runEval(opts: RunEvalOpts): Promise<EvalResult> {
   if (!response.ok) await refusal(response);
   let data = await response.json() as Record<string, unknown>;
   const runId = data.run_id;
+  let failures = 0;
   while (data.status === 'running' || data.status === 'pending') {
     if (typeof runId !== 'string' || !/^[0-9a-f-]{36}$/i.test(runId)) throw new Error('Missing review identifier.');
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('Trust Review timed out; no fallback assessment was performed.');
     await new Promise(resolve => setTimeout(resolve, Math.min(opts.pollIntervalMs ?? 3000, remaining)));
     if (Date.now() >= deadline) throw new Error('Trust Review timed out; no fallback assessment was performed.');
-    const poll = await transport(`${opts.cfg.baseUrl}/v1/pr-trust/review/${runId}/`, {
-      headers: { 'X-API-Key': opts.cfg.apiKey }, signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
-    });
-    if (!poll.ok) await refusal(poll);
-    data = await poll.json() as Record<string, unknown>;
+    // A timeout, dropped connection, unreadable reply or 5xx says nothing about the
+    // review itself, so ask again. This only repeats the GET: it never starts (or
+    // charges for) another review. Any other refusal is final.
+    try {
+      const poll = await transport(`${opts.cfg.baseUrl}/v1/pr-trust/review/${runId}/`, {
+        headers: { 'X-API-Key': opts.cfg.apiKey }, signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
+      });
+      if (!poll.ok) await refusal(poll);
+      data = await poll.json() as Record<string, unknown>;
+      failures = 0;
+    } catch (error) {
+      if (error instanceof ReviewApiError && error.httpStatus < 500) throw error;
+      if (++failures > MAX_POLL_RETRIES) throw error;
+    }
   }
   const result = parseResult(data);
   // No OIDC token and no more specific answer: the likely fix is on this workflow.
