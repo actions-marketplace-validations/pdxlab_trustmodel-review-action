@@ -31,6 +31,11 @@
   - `mode: enforce` and the `passed` output are unchanged.
 - README: the GitHub App alone posts nothing; each repository also needs the
   workflow.
+- A slow reply, dropped connection or server error (5xx) while waiting for the
+  score no longer ends the review: the Action asks again, up to 3 times in a
+  row, inside the same 5-minute limit. It does not start or charge for another
+  review. Refusals such as a rejected key or no credits are still reported at
+  once.
 
 # v1.4.2 — see why each dimension got its score (TRUS-2710)
 

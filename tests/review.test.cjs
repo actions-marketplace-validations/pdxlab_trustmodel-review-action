@@ -521,6 +521,60 @@ test('an unavailable evaluator keeps its original comment', () => {
 const { requestOidcToken, OIDC_AUDIENCE } = require('../dist_ts/eval.js');
 const OIDC = 'synthetic.oidc-token.for-tests';
 
+// TRUS-2941: one slow or dropped status check must not end a review that is still running.
+const RUNNING = {...na, status:'running', run_id:RUN};
+const PASSED = {...na, status:'passed', passed:true, pr_diff_evaluated:true, trust_score:90, run_id:RUN};
+const pollWith = replies => {
+  const calls = [];
+  const transport = async (url, req) => {
+    calls.push(req.method ?? 'GET');
+    if (calls.length === 1) return json(RUNNING, 201);
+    return replies[Math.min(calls.length - 2, replies.length - 1)]();
+  };
+  return { calls, run: () => runEval({...opts, pollIntervalMs: 1, transport}) };
+};
+const drop = () => { throw new TypeError('fetch failed'); };
+const slow = () => { throw new DOMException('timed out', 'TimeoutError'); };
+const unreadable = () => new Response('<html>bad gateway', {status:200});
+const down = () => json({}, 503);
+
+for (const [name, fail] of [['dropped connection', drop], ['timeout', slow], ['unreadable reply', unreadable], ['HTTP 503', down]]) {
+  test(`polling recovers from a ${name} without starting a second review`, async () => {
+    const p = pollWith([fail, fail, fail, () => json(PASSED)]);
+    assert.ok(verifiedPass(await p.run()));
+    assert.deepEqual(p.calls, ['POST','GET','GET','GET','GET']);
+  });
+  test(`polling gives up after 4 failures in a row: ${name}`, async () => {
+    const p = pollWith([fail]);
+    await assert.rejects(p.run());
+    assert.equal(p.calls.length, 5);
+  });
+}
+test('a successful status check resets the failure count', async () => {
+  const ok = () => json(RUNNING);
+  const p = pollWith([drop, drop, drop, ok, down, down, down, ok, () => json(PASSED)]);
+  assert.ok(verifiedPass(await p.run()));
+});
+for (const status of [400, 401, 402, 403, 404, 429]) test(`HTTP ${status} while polling is final, not retried`, async () => {
+  const p = pollWith([() => json({}, status)]);
+  await assert.rejects(p.run(), e => e.httpStatus === status);
+  assert.equal(p.calls.length, 2);
+});
+test('a failed result after a retry is still a failure', async () => {
+  const p = pollWith([drop, () => json({...PASSED, status:'failed', passed:false, trust_score:40})]);
+  const result = await p.run();
+  assert.equal(verifiedPass(result), false);
+  assert.equal(commitState(result, 'enforce'), 'failure');
+});
+test('retries stop at the overall deadline', async () => {
+  const started = Date.now(); let calls = 0;
+  await assert.rejects(runEval({...opts, timeoutMs: 30, pollIntervalMs: 20, transport: async () => {
+    if (++calls === 1) return json(RUNNING, 201);
+    throw new TypeError('fetch failed');
+  }}));
+  assert.ok(calls <= 3 && Date.now() - started < 2000);
+});
+
 test('the OIDC token is sent as a header on the review request only, never in the body or on polls', async () => {
   const seen = [];
   const result = await runEval({...opts, oidcToken: OIDC, pollIntervalMs: 1, transport: async (url, req) => {
