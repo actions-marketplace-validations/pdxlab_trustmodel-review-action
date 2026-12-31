@@ -1,3 +1,42 @@
+# v1.5.0 — advisory is never green without a pass (TRUS-2941); see what the Compliance score was checked against (TRUS-2790)
+
+- The PR comment now says which law the Compliance score was checked against,
+  for example `EU_AI_Act_2024`, or "general regulatory patterns" when no
+  `framework` is set.
+- A `framework` Trust Review does not check against (for example `hipaa` or
+  `gdpr`) is checked against general regulatory patterns, and the comment now
+  says so instead of "no `framework` set". The run log warns and lists the
+  supported values: `nist-ai-rmf`, `eu-ai-act`, `iso-42001`, `owasp-llm`,
+  `nyc-ll144`, `eeoc`, `ecoa`, `fda-samd`.
+- New optional inputs `jurisdiction` (`EU`, `US`, `US-CA`, `US-NY`) and
+  `party_role` (`provider`, `deployer`, `controller`, `processor`,
+  `covered_entity`, `business_associate`, `debt_collector`), also readable as
+  `eval.jurisdiction` / `eval.party_role` in `.trustmodel.yml`. They are shown
+  with the Compliance score and never change it. Any other value stops the run
+  with an error naming the allowed values.
+- No change to the score, the dimension weights or the pass threshold. Runs
+  without the new inputs send exactly the same request as v1.4.2, and a
+  gateway that does not report the scope gets exactly the v1.4.2 comment.
+- README: corrected. `framework` never re-weighted the score; the five
+  dimensions always use fixed weights (25/25/20/15/15).
+- **Behaviour change for `@v1` users in advisory mode (the default)
+  (TRUS-2941):** the `trustmodel/trust-review` status is green only when the PR
+  passed or had no AI files to review. A score below your threshold, or a review
+  that did not run, is now `pending` (yellow) instead of `success`. The status
+  text says which, for example "Advisory, not enforced: PR diff evaluation did
+  not pass (59/100)".
+  - Pending does not block a merge unless your repository requires the check. If
+    you made `trustmodel/trust-review` required, either remove that rule or set
+    `mode: enforce`.
+  - `mode: enforce` and the `passed` output are unchanged.
+- README: the GitHub App alone posts nothing; each repository also needs the
+  workflow.
+- A slow reply, dropped connection or server error (5xx) while waiting for the
+  score no longer ends the review: the Action asks again, up to 3 times in a
+  row, inside the same 5-minute limit. It does not start or charge for another
+  review. Refusals such as a rejected key or no credits are still reported at
+  once.
+
 # v1.4.2 — see why each dimension got its score (TRUS-2710)
 
 - The PR comment now has a **Why this score** table. For each dimension it

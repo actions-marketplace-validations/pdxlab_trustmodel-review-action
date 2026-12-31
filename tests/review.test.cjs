@@ -349,15 +349,33 @@ test('no website below is mentioned when website information is disabled', () =>
   assert.doesNotMatch(buildComment(unavailable()),/website assessment below|Website TrustScore/);
 });
 
-// ---- TRUS-2595: advisory mode (default) never blocks; enforce is today's gate ----
+// ---- TRUS-2595: advisory mode (default) never fails a PR; enforce is today's gate ----
 const failed40=()=>parseResult({status:'failed',passed:false,pr_diff_evaluated:true,trust_score:40});
 const passed90=()=>parseResult({status:'passed',passed:true,pr_diff_evaluated:true,trust_score:90});
 const pubMode=(kit,result,mode)=>publishResult({octokit:kit,owner:'acme',repo:'app',prNumber:1,headSha:opts.headSha,result,mode});
 
-test('advisory: every result is a non-blocking success status', () => {
-  for (const r of [unavailable(), evaluationError(), failed40(), passed90(), skipped()]) {
-    assert.equal(commitState(r,'advisory'),'success', r.status);
+// TRUS-2941: green means a verified pass, or no AI files to review. Nothing else.
+test('advisory: only a verified pass or a no-AI skip is green; the rest is pending, never red', () => {
+  for (const r of [passed90(), skipped()]) assert.equal(commitState(r,'advisory'),'success', r.status);
+  for (const r of [unavailable(), evaluationError(), failed40()]) {
+    assert.equal(commitState(r,'advisory'),'pending', r.status);
   }
+});
+test('advisory: an unverified "passed" result is not green', () => {
+  for (const r of [{...passed90(), passed:false}, {...passed90(), prDiffEvaluated:false}]) {
+    assert.equal(commitState(r,'advisory'),'pending');
+  }
+});
+test('a review that did not run shows no score in the comment or the status', () => {
+  for (const mode of ['advisory','enforce']) {
+    for (const r of [unavailable(), evaluationError(), notRun('api_key_rejected')]) {
+      assert.doesNotMatch(buildComment(r,undefined,mode), /\d+\/100|TrustScore/);
+      assert.doesNotMatch(statusDescription(r,mode), /\/100/);
+    }
+  }
+});
+test('the advisory note says a required check still blocks', () => {
+  assert.match(ADVISORY_NOTE, /unless your repository requires the `trustmodel\/trust-review` check/);
 });
 test('enforce keeps today\'s gate exactly', () => {
   assert.equal(commitState(unavailable(),'enforce'),'pending');
@@ -383,9 +401,9 @@ test('advisory comment says it is not blocking; a verified pass and enforce do n
   assert.ok(!buildComment(passed90(),undefined,'advisory').includes(ADVISORY_NOTE));
   assert.ok(!buildComment(failed40(),undefined,'enforce').includes(ADVISORY_NOTE));
 });
-test('advisory publishes a success status with its advisory description, then the comment', async () => {
+test('advisory publishes a pending status with its advisory description, then the comment', async () => {
   const kit=octokit(); await pubMode(kit, failed40(), 'advisory');
-  assert.equal(kit.calls[0][1].state,'success');
+  assert.equal(kit.calls[0][1].state,'pending');
   assert.equal(kit.calls[0][1].context,'trustmodel/trust-review');
   assert.match(kit.calls[0][1].description,/^Advisory, not enforced/);
   assert.ok(kit.calls[1][1].body.includes(ADVISORY_NOTE));
@@ -469,7 +487,7 @@ for (const [status, body, reason, heading, next] of refusalCases) {
       assert.doesNotMatch(statusDescription(result, mode), new RegExp(SECRET));
       assert.ok(statusDescription(result, mode).length <= 140);
     }
-    assert.equal(commitState(result, 'advisory'), 'success');
+    assert.equal(commitState(result, 'advisory'), 'pending');
     assert.equal(commitState(result, 'enforce'), 'error');
   });
 }
@@ -503,6 +521,60 @@ test('an unavailable evaluator keeps its original comment', () => {
 const { requestOidcToken, OIDC_AUDIENCE } = require('../dist_ts/eval.js');
 const OIDC = 'synthetic.oidc-token.for-tests';
 
+// TRUS-2941: one slow or dropped status check must not end a review that is still running.
+const RUNNING = {...na, status:'running', run_id:RUN};
+const PASSED = {...na, status:'passed', passed:true, pr_diff_evaluated:true, trust_score:90, run_id:RUN};
+const pollWith = replies => {
+  const calls = [];
+  const transport = async (url, req) => {
+    calls.push(req.method ?? 'GET');
+    if (calls.length === 1) return json(RUNNING, 201);
+    return replies[Math.min(calls.length - 2, replies.length - 1)]();
+  };
+  return { calls, run: () => runEval({...opts, pollIntervalMs: 1, transport}) };
+};
+const drop = () => { throw new TypeError('fetch failed'); };
+const slow = () => { throw new DOMException('timed out', 'TimeoutError'); };
+const unreadable = () => new Response('<html>bad gateway', {status:200});
+const down = () => json({}, 503);
+
+for (const [name, fail] of [['dropped connection', drop], ['timeout', slow], ['unreadable reply', unreadable], ['HTTP 503', down]]) {
+  test(`polling recovers from a ${name} without starting a second review`, async () => {
+    const p = pollWith([fail, fail, fail, () => json(PASSED)]);
+    assert.ok(verifiedPass(await p.run()));
+    assert.deepEqual(p.calls, ['POST','GET','GET','GET','GET']);
+  });
+  test(`polling gives up after 4 failures in a row: ${name}`, async () => {
+    const p = pollWith([fail]);
+    await assert.rejects(p.run());
+    assert.equal(p.calls.length, 5);
+  });
+}
+test('a successful status check resets the failure count', async () => {
+  const ok = () => json(RUNNING);
+  const p = pollWith([drop, drop, drop, ok, down, down, down, ok, () => json(PASSED)]);
+  assert.ok(verifiedPass(await p.run()));
+});
+for (const status of [400, 401, 402, 403, 404, 429]) test(`HTTP ${status} while polling is final, not retried`, async () => {
+  const p = pollWith([() => json({}, status)]);
+  await assert.rejects(p.run(), e => e.httpStatus === status);
+  assert.equal(p.calls.length, 2);
+});
+test('a failed result after a retry is still a failure', async () => {
+  const p = pollWith([drop, () => json({...PASSED, status:'failed', passed:false, trust_score:40})]);
+  const result = await p.run();
+  assert.equal(verifiedPass(result), false);
+  assert.equal(commitState(result, 'enforce'), 'failure');
+});
+test('retries stop at the overall deadline', async () => {
+  const started = Date.now(); let calls = 0;
+  await assert.rejects(runEval({...opts, timeoutMs: 30, pollIntervalMs: 20, transport: async () => {
+    if (++calls === 1) return json(RUNNING, 201);
+    throw new TypeError('fetch failed');
+  }}));
+  assert.ok(calls <= 3 && Date.now() - started < 2000);
+});
+
 test('the OIDC token is sent as a header on the review request only, never in the body or on polls', async () => {
   const seen = [];
   const result = await runEval({...opts, oidcToken: OIDC, pollIntervalMs: 1, transport: async (url, req) => {
@@ -527,7 +599,7 @@ test('without a token the request has no OIDC header and the PR says how to veri
   assert.match(comment, /id-token: write/);
   assert.match(comment, /forks cannot be verified/);
   assert.equal(commitState(result, 'enforce'), 'pending');
-  assert.equal(commitState(result, 'advisory'), 'success');
+  assert.equal(commitState(result, 'advisory'), 'pending');
 });
 
 test('no_ai_changes and real results are not changed by a missing token', async () => {
@@ -553,6 +625,7 @@ for (const [code, heading, next] of [
     assert.match(comment, next);
     assert.doesNotMatch(comment, new RegExp(SECRET));
     assert.ok(statusDescription(result, mode).length <= 140);
+    assert.equal(commitState(result, mode), 'pending');
   }
 });
 

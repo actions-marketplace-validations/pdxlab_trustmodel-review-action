@@ -1,5 +1,5 @@
 import * as core from '@actions/core';
-import { Config, ReviewMode } from './config';
+import { Config, ReviewMode, JURISDICTIONS, PARTY_ROLES } from './config';
 
 export type EvalStatus = 'skipped' | 'not_available' | 'passed' | 'failed' | 'error';
 export interface EvalResult {
@@ -20,6 +20,9 @@ export interface EvalResult {
   // input. Server-supplied text: comment.ts escapes it before rendering.
   findings?: Record<string, Finding[]>;
   coverage?: Coverage;
+  // TRUS-2790: what the Compliance score was checked against. Display only.
+  // Absent when the gateway sent none (older gateway or evaluator).
+  complianceScope?: ComplianceScope;
   // Why nothing was scored, when the Action knows. Chosen only from status
   // codes and reason codes, never from server text (see comment.ts).
   reason?: NotRunReason;
@@ -53,6 +56,20 @@ export interface Finding { path: string; lineStart: number | null; lineEnd: numb
 export interface Coverage {
   changedLines: number | null; changedLinesSent: number | null;
   filesNotSent: string[]; filesNotRead: Record<string, string>; comparedAgainst: string | null;
+}
+// TRUS-2790: the law keys a Trust Review framework can report, with the name the
+// comment shows. Only these are displayed; the server's text never is.
+export const LAW_NAMES: Record<string, string> = {
+  NIST_AI_RMF_1_0: 'NIST AI RMF 1.0', EU_AI_Act_2024: 'EU AI Act', ISO_42001_2023: 'ISO/IEC 42001',
+  OWASP_LLM_Top10_2025: 'OWASP Top 10 for LLM Applications (2025)', NYC_LL144_2021: 'NYC Local Law 144',
+  Title_VII_1964: 'Title VII (EEOC)', ECOA_1974: 'ECOA', FDA_SaMD: 'FDA SaMD',
+};
+export interface ComplianceScope {
+  frameworks: string[];
+  // Keys the server sent that this Action version cannot name: the comment then
+  // says a framework was checked, never "general regulatory patterns".
+  unnamedFrameworks: number;
+  jurisdiction: string | null; partyRole: string | null; asOf: string | null;
 }
 const isScore = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
 // Extra detail, never a gate input: a malformed entry is dropped, never an error.
@@ -107,6 +124,17 @@ export function parseCoverage(raw: unknown): Coverage | undefined {
     comparedAgainst: raw.compared_against === 'merge_base' || raw.compared_against === 'base_tip' ? raw.compared_against : null,
   };
 }
+export function parseComplianceScope(raw: unknown): ComplianceScope | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.frameworks)) return undefined;
+  const keys = raw.frameworks.slice(0, 10).filter((k): k is string => typeof k === 'string');
+  const frameworks = [...new Set(keys.filter(k => Object.prototype.hasOwnProperty.call(LAW_NAMES, k)))];
+  const listed = (v: unknown, allowed: readonly string[]) => typeof v === 'string' && allowed.includes(v) ? v : null;
+  return {
+    frameworks, unnamedFrameworks: new Set(keys).size - frameworks.length,
+    jurisdiction: listed(raw.jurisdiction, JURISDICTIONS), partyRole: listed(raw.party_role, PARTY_ROLES),
+    asOf: typeof raw.as_of === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.as_of) ? raw.as_of : null,
+  };
+}
 export const unavailable = (message = 'PR diff evaluation is not available. No code was evaluated.'): EvalResult => ({
   status: 'not_available', passed: false, prDiffEvaluated: false, trustScore: null, grade: null, message,
 });
@@ -132,9 +160,10 @@ export const verifiedPass = (r: EvalResult): boolean => r.status === 'passed' &&
 export const skipped = (): EvalResult => ({ ...unavailable('No AI-related files changed; review skipped. No code was evaluated.'), status: 'skipped' });
 export function commitState(r: EvalResult, mode: ReviewMode = 'enforce'): 'success' | 'pending' | 'failure' | 'error' {
   if (r.status === 'skipped' || verifiedPass(r)) return 'success';
-  // Advisory never blocks or hangs a merge. The status description and the
-  // `passed` output still say the PR was not verified (see comment.ts).
-  if (mode === 'advisory') return 'success';
+  // TRUS-2941: green only ever means the two cases above. Advisory reports the
+  // rest as pending: not a pass, and not a failure. It blocks a merge only if the
+  // repository requires this check.
+  if (mode === 'advisory') return 'pending';
   if (r.status === 'not_available') return 'pending';
   return r.status === 'failed' && r.prDiffEvaluated ? 'failure' : 'error';
 }
@@ -176,6 +205,7 @@ export function parseResult(data: unknown): EvalResult {
       dimensions: parseDimensions(d.dimension_variance),
       findings: parseFindings(d.findings),
       coverage: parseCoverage(d.coverage),
+      complianceScope: parseComplianceScope(d.compliance_scope),
     } : {}),
   };
 }
@@ -188,6 +218,8 @@ export interface RunEvalOpts {
   oidcToken?: string;
   transport?: typeof fetch; timeoutMs?: number; pollIntervalMs?: number;
 }
+// TRUS-2941: status checks that may fail in a row before the review is given up.
+const MAX_POLL_RETRIES = 3;
 export async function runEval(opts: RunEvalOpts): Promise<EvalResult> {
   if (!opts.cfg.apiKey) return unavailable('PR diff evaluation is not available. An API key is required to record metadata.');
   const transport = opts.transport ?? fetch;
@@ -198,6 +230,10 @@ export async function runEval(opts: RunEvalOpts): Promise<EvalResult> {
     method: 'POST', headers,
     body: JSON.stringify({ repo: opts.repo, pr_number: opts.prNumber, base_sha: opts.baseSha, head_sha: opts.headSha,
                            changed_files: opts.changedFiles, threshold: opts.cfg.threshold, framework: opts.cfg.framework ?? '',
+                           // TRUS-2790: only when declared. A gateway that predates these
+                           // fields refuses unknown keys, so an unset run is sent unchanged.
+                           ...(opts.cfg.jurisdiction ? { jurisdiction: opts.cfg.jurisdiction } : {}),
+                           ...(opts.cfg.partyRole ? { party_role: opts.cfg.partyRole } : {}),
                            // Sent only when non-empty, so such a PR's request is unchanged for older gateways.
                            ...(opts.importMatchedFiles?.length ? { import_matched_files: opts.importMatchedFiles } : {}) }),
     signal: AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now()))),
@@ -205,17 +241,27 @@ export async function runEval(opts: RunEvalOpts): Promise<EvalResult> {
   if (!response.ok) await refusal(response);
   let data = await response.json() as Record<string, unknown>;
   const runId = data.run_id;
+  let failures = 0;
   while (data.status === 'running' || data.status === 'pending') {
     if (typeof runId !== 'string' || !/^[0-9a-f-]{36}$/i.test(runId)) throw new Error('Missing review identifier.');
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('Trust Review timed out; no fallback assessment was performed.');
     await new Promise(resolve => setTimeout(resolve, Math.min(opts.pollIntervalMs ?? 3000, remaining)));
     if (Date.now() >= deadline) throw new Error('Trust Review timed out; no fallback assessment was performed.');
-    const poll = await transport(`${opts.cfg.baseUrl}/v1/pr-trust/review/${runId}/`, {
-      headers: { 'X-API-Key': opts.cfg.apiKey }, signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
-    });
-    if (!poll.ok) await refusal(poll);
-    data = await poll.json() as Record<string, unknown>;
+    // A timeout, dropped connection, unreadable reply or 5xx says nothing about the
+    // review itself, so ask again. This only repeats the GET: it never starts (or
+    // charges for) another review. Any other refusal is final.
+    try {
+      const poll = await transport(`${opts.cfg.baseUrl}/v1/pr-trust/review/${runId}/`, {
+        headers: { 'X-API-Key': opts.cfg.apiKey }, signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
+      });
+      if (!poll.ok) await refusal(poll);
+      data = await poll.json() as Record<string, unknown>;
+      failures = 0;
+    } catch (error) {
+      if (error instanceof ReviewApiError && error.httpStatus < 500) throw error;
+      if (++failures > MAX_POLL_RETRIES) throw error;
+    }
   }
   const result = parseResult(data);
   // No OIDC token and no more specific answer: the likely fix is on this workflow.
